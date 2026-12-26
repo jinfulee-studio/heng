@@ -65,15 +65,18 @@ pub(super) fn run(
     ensure!(isolated, "自动测量需要断网");
     let engine = acceptance::engine_digest()?;
     let tool = id.map(|name| r.tool(name)).transpose()?;
-    let digest = if let Some(t) = tool {
+    let (digest, expected) = if let Some(t) = tool {
         ensure!(
             matches!(t.kind, Kind::Judge | Kind::Number) && t.usage != "irreversible",
             "只支持可逆的判断或计数工具"
         );
         let status = receipt::status(root, r, t, None)?;
-        acceptance::tool_digest(&engine, &status, None)?
+        (
+            acceptance::tool_digest(&engine, &status, None)?,
+            Some(status.classification.evidence_sha256),
+        )
     } else {
-        engine
+        (engine, None)
     };
     let mut times: [Vec<u128>; 4] = Default::default();
     let mut counts = vec![];
@@ -84,7 +87,12 @@ pub(super) fn run(
         let result = selfcheck::check(true).and_then(|_| {
             if let Some(t) = tool {
                 ACTIVE.with(|v| v.set(Some(Totals::default())));
-                examine(root, r, t, true, None).map(|x| x.verdict)
+                let exam = examine(root, r, t, true, None)?;
+                ensure!(
+                    Some(&exam.classification.evidence_sha256) == expected.as_ref(),
+                    "取证期间版本变化"
+                );
+                Ok(exam.verdict)
             } else {
                 Ok(crate::judge::Verdict::Pass)
             }
