@@ -71,7 +71,11 @@ fn nominal<'a>(rows: impl Iterator<Item = &'a Vec<Option<String>>>) -> Option<f6
         }
     }
     let expected: f64 = totals.values().map(|c| c * (n - c)).sum();
-    (expected > 0.).then(|| 1. - observed * (n - 1.) / expected)
+    if expected > 0. {
+        Some(1. - observed * (n - 1.) / expected)
+    } else {
+        None
+    }
 }
 
 pub fn alpha(rows: &[Vec<Option<String>>]) -> Option<f64> {
