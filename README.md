@@ -78,4 +78,4 @@ cargo test --locked
 
 ## 综合验收与批量分类
 
-用 `heng accept --json` 同时核对衡台自考、当前工具的质量回执和[全链路对照矩阵](docs/acceptance.md)。缺证不会通过。用 `heng classify --batch facts.json --json` 一次分类非空事实数组，保留原顺序和重复项，遇到格式错误整批拒绝。
+单独运行 `heng accept --engine-only --json` 可在当前目录或 `--root` 指定的目录验收衡台，无需 Git 或工具登记。仍须通过断网自考和实测对照。用 `heng accept --json` 同时核对衡台自考、当前工具的质量回执和[全链路对照矩阵](docs/acceptance.md)。缺证不会通过。用 `heng classify --batch facts.json --json` 一次分类非空事实数组，保留原顺序和重复项，遇到格式错误整批拒绝。

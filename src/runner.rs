@@ -30,20 +30,12 @@ impl Run {
 
 fn sandbox(cwd: &Path, hidden: &[PathBuf]) -> Command {
     let mut cmd = Command::new("bwrap");
-    cmd.args([
-        "--unshare-all",
-        "--die-with-parent",
-        "--ro-bind",
-        "/",
-        "/",
-        "--dev",
-        "/dev",
-        "--proc",
-        "/proc",
-        "--bind",
-    ])
-    .arg(cwd)
-    .arg(cwd);
+    cmd.args(["--unshare-all", "--die-with-parent"])
+        .args(["--ro-bind", "/", "/"])
+        .args(["--dev", "/dev", "--proc", "/proc"])
+        .arg("--bind")
+        .arg(cwd)
+        .arg(cwd);
     for path in hidden {
         if path.is_file() {
             cmd.args(["--ro-bind", "/dev/null"]).arg(path);
@@ -115,6 +107,8 @@ fn spawn(cmd: &mut Command, limit: Duration) -> Result<i32, String> {
 
 fn wait(child: &mut Child, limit: Duration) -> Result<i32, String> {
     let start = Instant::now();
+    #[cfg(target_os = "linux")]
+    linux::wait_exit(child.id() as i32, limit);
     loop {
         match child.try_wait() {
             Ok(Some(status)) => {
@@ -133,12 +127,7 @@ fn wait(child: &mut Child, limit: Duration) -> Result<i32, String> {
             result => {
                 stop(child);
                 let _ = child.wait();
-                return Err(if result.is_err() {
-                    "等待失败"
-                } else {
-                    "超时"
-                }
-                .into());
+                return Err(result.map_or("等待失败", |_| "超时").into());
             }
         }
     }
@@ -157,13 +146,9 @@ fn execute(argv: &[String], cwd: &Path, isolated: Isolation, limit: Duration) ->
     let mut cmd = if let Some(hidden) = isolated {
         let mut wrapper = sandbox(cwd, hidden);
         // 包装器自身启动失败不能被判为拦截。
+        const LAUNCH: &str = r#"printf 'heng-started' >&2; exec "$@""#;
         wrapper
-            .args([
-                "/bin/sh",
-                "-c",
-                r#"printf 'heng-started' >&2; exec "$@""#,
-                "heng",
-            ])
+            .args(["/bin/sh", "-c", LAUNCH, "heng"])
             .arg(&argv[0]);
         wrapper
     } else {
@@ -178,10 +163,10 @@ fn execute(argv: &[String], cwd: &Path, isolated: Isolation, limit: Duration) ->
     let code = spawn(&mut cmd, limit);
     let mut stderr = bytes(err)?;
     if isolated.is_some() && code.is_ok() {
-        let Some(data) = stderr.strip_prefix(b"heng-started") else {
+        if !stderr.starts_with(b"heng-started") {
             return Ok(Run::error("隔离程序起不来"));
-        };
-        stderr = data.to_vec();
+        }
+        stderr.drain(..b"heng-started".len());
     }
     Ok(Run {
         code,

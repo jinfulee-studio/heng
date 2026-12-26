@@ -97,3 +97,93 @@ fn reject_positional_samples() {
     c["cells"][0]["sample"] = json!([true, true, 9500, 1, 2, 0, 20, 35, 10, 3, 5, 2, 100, 2, 1, 2]);
     assert!(!judge(b, c, "pass").issues.is_empty());
 }
+
+fn reviewed(b: &Value, c: &Value, r: &Value) -> Assessment<'static> {
+    let root = tempfile::tempdir().unwrap();
+    for (side, value) in [("baseline", b), ("candidate", c), ("review", r)] {
+        let dir = root.path().join("evals/heng/optimization").join(side);
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("@heng.json"), value.to_string()).unwrap();
+    }
+    assess(root.path(), "@heng", "new".into(), "pass")
+}
+fn bind(b: &Value, c: &mut Value, r: &mut Value) {
+    c["baseline_sha256"] = json!(format!("{:x}", Sha256::digest(b.to_string())));
+    r["baseline_sha256"] = c["baseline_sha256"].clone();
+    r["candidate_file_sha256"] = json!(format!("{:x}", Sha256::digest(c.to_string())));
+}
+
+#[test]
+fn missing_requires_matching_independent_traces_on_both_sides() {
+    let (mut b, mut c) = pair();
+    for i in 2..=3 {
+        b["cells"][i]["sample"] = Value::Null;
+        for field in c["cells"][i]["sample"]
+            .as_object_mut()
+            .unwrap()
+            .values_mut()
+        {
+            *field = Value::Null;
+        }
+    }
+    let run = json!({"exit_code":3,"calls":[1,2,0,0]});
+    let mut r = json!({"stops":[{"key":["user","read","ok"],"expected_exit":3,
+        "baseline_runs":[run],"candidate_runs":[run]}]});
+    bind(&b, &mut c, &mut r);
+    assert_eq!(
+        judge(b.clone(), c.clone(), "pass").status,
+        State::MissingEvidence
+    );
+    let row = reviewed(&b, &c, &r);
+    assert_eq!(row.status, State::Pass);
+    assert_eq!(row.compared, 2);
+    assert_eq!(row.cells[3].status, State::NotApplicable);
+    for invalid in [
+        json!([]),
+        json!([{"exit_code":2,"calls":[1,2,0,0]}]),
+        json!([{"exit_code":3,"calls":[1,0,1,0]}]),
+        json!([{"exit_code":3,"calls":[1,2,1,0]}]),
+    ] {
+        let mut bad = r.clone();
+        bad["stops"][0]["candidate_runs"] = invalid;
+        assert_eq!(reviewed(&b, &c, &bad).status, State::MissingEvidence);
+    }
+    c["cells"][0]["sample"]["interactions"] = json!(0);
+    assert_eq!(reviewed(&b, &c, &r).status, State::MissingEvidence);
+    c["cells"][2]["status"] = json!("not_applicable");
+    bind(&b, &mut c, &mut r);
+    assert_eq!(reviewed(&b, &c, &r).status, State::MissingEvidence);
+}
+
+#[test]
+fn increases_require_a_matched_counterfactual_and_global_gain() {
+    let (b, mut c) = pair();
+    let mut without = b["cells"][1]["sample"].clone();
+    without["functional"] = json!(false);
+    let mut r = json!({"costs":[{"key":["user","read","ok","module"],"metric":"code_lines",
+        "reason":"private-review","without":without}]});
+    c["cells"][1]["sample"]["code_lines"] = json!(101);
+    bind(&b, &mut c, &mut r);
+    assert_eq!(reviewed(&b, &c, &r).status, State::Fail);
+    c["cells"][0]["sample"]["hops"] = json!(1);
+    bind(&b, &mut c, &mut r);
+    let row = reviewed(&b, &c, &r);
+    assert_eq!(row.status, State::Pass);
+    assert_eq!(row.necessary_costs.len(), 1);
+    assert!(!serde_json::to_string(&row)
+        .unwrap()
+        .contains("private-review"));
+    let mut bad = r.clone();
+    bad["costs"][0]["without"]["functional"] = json!(true);
+    assert_eq!(reviewed(&b, &c, &bad).status, State::Fail);
+    c["cells"][2]["sample"]["quality_bp"] = json!(9499);
+    bind(&b, &mut c, &mut r);
+    assert_eq!(reviewed(&b, &c, &r).status, State::Fail);
+}
+
+#[test]
+fn slower_measurements_cannot_establish_equivalence() {
+    let (b, mut c) = pair();
+    c["cells"][0]["sample"]["p95_us"] = json!(36);
+    assert_eq!(judge(b, c, "pass").status, State::MissingEvidence);
+}

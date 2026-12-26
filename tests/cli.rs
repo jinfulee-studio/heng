@@ -265,3 +265,23 @@ fn capture_requires_isolation_and_never_saves_a_receipt() {
         assert_eq!(layer["p50_us"], layer["p95_us"]);
     }
 }
+
+#[test]
+fn engine_only_needs_evidence_but_no_registration_or_git() {
+    let tmp = tempfile::tempdir().unwrap();
+    let r = heng(tmp.path(), &["accept", "--engine-only"], 1);
+    assert_eq!(r["scope"], "engine_only");
+    assert_eq!(r["engine_accepted"], false);
+    assert_eq!(r["subjects"].as_array().unwrap().len(), 1);
+    assert_eq!(r["subjects"][0]["subject"], "@heng");
+    assert!(r["subjects"][0]["candidate_sha256"].as_str().unwrap().len() == 64);
+    for args in [vec!["demo"], vec!["--private", "."]] {
+        let result = Command::new(env!("CARGO_BIN_EXE_heng"))
+            .current_dir(tmp.path())
+            .args(["accept", "--engine-only"])
+            .args(args)
+            .output()
+            .unwrap();
+        assert_eq!(result.status.code(), Some(2));
+    }
+}

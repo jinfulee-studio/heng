@@ -34,6 +34,9 @@ enum Action {
     },
     /// 综合验收衡台和指定工具（默认全部），核对质量与全链路开销
     Accept {
+        /// 只验收衡台自身，不读取工具登记
+        #[arg(long, conflicts_with_all = ["id", "private"])]
+        engine_only: bool,
         id: Option<String>,
         #[arg(long)]
         private: Option<PathBuf>,
@@ -136,15 +139,25 @@ fn dispatch(action: Action, root: Option<PathBuf>, isolated: bool) -> Result<u8>
         return Ok(0);
     }
     let root = root.context("找不到仓库根目录")?.canonicalize()?;
+    if let Action::Accept {
+        engine_only: true,
+        json,
+        ..
+    } = action
+    {
+        return acceptance::run(&root, None, None, None, isolated, json);
+    }
     let registry = Registry::load(&root)?;
     match action {
         Action::Check => unreachable!(),
         Action::Capture { id, rounds } => {
             capture::run(&root, &registry, id.as_deref(), rounds, isolated)
         }
-        Action::Accept { id, private, json } => acceptance::run(
+        Action::Accept {
+            id, private, json, ..
+        } => acceptance::run(
             &root,
-            &registry,
+            Some(&registry),
             id.as_deref(),
             private.as_deref(),
             isolated,

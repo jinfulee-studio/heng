@@ -71,14 +71,30 @@ fn signal(fd: &OwnedFd, sig: i32) -> bool {
     unsafe { libc::syscall(libc::SYS_pidfd_send_signal, fd.as_raw_fd(), sig, 0usize, 0) == 0 }
 }
 
+fn pidfd(pid: i32) -> Option<OwnedFd> {
+    let raw = unsafe { libc::syscall(libc::SYS_pidfd_open, pid, 0) } as i32;
+    // SAFETY: pidfd_open 成功返回仅由这里持有的新描述符。
+    (raw >= 0).then(|| unsafe { OwnedFd::from_raw_fd(raw) })
+}
+
+// 等待退出事件，不回收进程。旧内核或不支持 poll 时调用方仍可按原方式等待。
+pub(super) fn wait_exit(pid: i32, limit: std::time::Duration) {
+    let Some(fd) = pidfd(pid) else { return };
+    let mut event = libc::pollfd {
+        fd: fd.as_raw_fd(),
+        events: libc::POLLIN,
+        revents: 0,
+    };
+    let ms = limit.as_millis().min(i32::MAX as u128) as i32;
+    // SAFETY: 单个可写事件，fd 覆盖整个等待期。中断后回到原截止时间检查。
+    unsafe {
+        libc::poll(&mut event, 1, ms);
+    }
+}
+
 fn stop_child(parent: i32, pid: i32) -> Option<OwnedFd> {
     // 先固定进程再核对父子关系，扫描期间退出或被复用的编号不能指向别的任务。
-    let raw = unsafe { libc::syscall(libc::SYS_pidfd_open, pid, 0) } as i32;
-    if raw < 0 {
-        return None;
-    }
-    // SAFETY: pidfd_open 成功返回仅由这里持有的新描述符。
-    let fd = unsafe { OwnedFd::from_raw_fd(raw) };
+    let fd = pidfd(pid)?;
     (parent_pid(pid) == Some(parent) && signal(&fd, libc::SIGSTOP)).then_some(fd)
 }
 
@@ -118,11 +134,11 @@ fn scan(root: i32, mut visit: impl FnMut(i32, i32) -> bool) {
 pub(super) fn kill_descendants(root: i32) {
     let mut stopped = Vec::new();
     let mut stop = |parent, child| {
-        if let Some(fd) = stop_child(parent, child) {
-            stopped.push(fd);
-            return true;
-        }
-        false
+        let Some(fd) = stop_child(parent, child) else {
+            return false;
+        };
+        stopped.push(fd);
+        true
     };
     let mut todo = vec![root];
     while let Some(parent) = todo.pop() {
