@@ -81,3 +81,19 @@ fn incomplete_changed_or_duplicate_matrix_never_passes() {
         assert!(!judge(bad, next, "pass").issues.is_empty());
     }
 }
+
+#[test]
+fn invalid_measurements_do_not_echo_values() {
+    let (b, mut c) = pair();
+    c["cells"][0]["sample"]["hops"] = json!("sensitive-value");
+    let row = judge(b, c, "pass");
+    assert_eq!(row.issues.len(), 1);
+    assert!(!row.issues[0].contains("sensitive-value"));
+}
+
+#[test]
+fn reject_positional_samples() {
+    let (b, mut c) = pair();
+    c["cells"][0]["sample"] = json!([true, true, 9500, 1, 2, 0, 20, 35, 10, 3, 5, 2, 100, 2, 1, 2]);
+    assert!(!judge(b, c, "pass").issues.is_empty());
+}

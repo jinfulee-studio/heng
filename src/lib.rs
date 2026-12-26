@@ -1,4 +1,5 @@
 mod acceptance;
+mod capture;
 pub mod classification;
 mod judge;
 mod private;
@@ -25,6 +26,12 @@ enum Action {
     /// 用可手算的计数器和故障工具核对判卷程序
     #[command(name = "self")]
     Check,
+    /// 断网实测自考或指定只读工具的公开考试，不保存回执
+    Capture {
+        id: Option<String>,
+        #[arg(long,default_value_t=20,value_parser=clap::value_parser!(u16).range(1..=100))]
+        rounds: u16,
+    },
     /// 综合验收衡台和指定工具（默认全部），核对质量与全链路开销
     Accept {
         id: Option<String>,
@@ -69,7 +76,7 @@ pub fn run(args: HengArgs, root: Option<PathBuf>) -> u8 {
     let _reaper = runner::linux::Reaper::enter();
     let isolated = matches!(
         args.action,
-        Action::Check | Action::Exam { .. } | Action::Accept { .. }
+        Action::Check | Action::Capture { .. } | Action::Exam { .. } | Action::Accept { .. }
     ) && runner::network_isolated();
     dispatch(args.action, root, isolated).unwrap_or_else(|e| {
         eprintln!("heng {e:#}");
@@ -132,6 +139,9 @@ fn dispatch(action: Action, root: Option<PathBuf>, isolated: bool) -> Result<u8>
     let registry = Registry::load(&root)?;
     match action {
         Action::Check => unreachable!(),
+        Action::Capture { id, rounds } => {
+            capture::run(&root, &registry, id.as_deref(), rounds, isolated)
+        }
         Action::Accept { id, private, json } => acceptance::run(
             &root,
             &registry,
@@ -248,6 +258,7 @@ fn examine(
     isolated: bool,
     dir: Option<&Path>,
 ) -> Result<Receipt> {
+    let _span = capture::span(0);
     let (version, cases) = Version::read(root, r, tool)?;
     let private = dir
         .map(|p| private::Exam::load(root, p, tool, &cases))

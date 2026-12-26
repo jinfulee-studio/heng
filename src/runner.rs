@@ -153,6 +153,7 @@ fn bytes(mut f: fs::File) -> Result<Vec<u8>> {
 }
 
 fn execute(argv: &[String], cwd: &Path, isolated: Isolation, limit: Duration) -> Result<Run> {
+    let _span = crate::capture::span(2);
     let mut cmd = if let Some(hidden) = isolated {
         let mut wrapper = sandbox(cwd, hidden);
         // 包装器自身启动失败不能被判为拦截。
@@ -243,6 +244,7 @@ pub fn runs_from(
     deadline: Option<Instant>,
     self_check_seeds: Option<[u8; 3]>,
 ) -> Result<Vec<Run>> {
+    let _span = crate::capture::span(1);
     let tmp = tempdir()?;
     let work = tmp.path().join("work");
     let input = match &src {

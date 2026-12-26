@@ -77,7 +77,7 @@ impl Assessment<'_> {
             candidate.baseline_sha256 == format!("{:x}", Sha256::digest(bytes)),
             "基线已变"
         );
-        let matrix: Baseline = serde_json::from_slice(bytes)?;
+        let matrix: Baseline = parse(bytes)?;
         ensure!(!matrix.version.trim().is_empty(), "缺基线版本");
         let axes = [
             matrix.roles,
@@ -164,6 +164,24 @@ impl Assessment<'_> {
     }
 }
 
+// 测量值可能包含误填的原文。只报位置，不转发反序列化器的错误消息。
+fn parse<T: serde::de::DeserializeOwned>(bytes: &[u8]) -> Result<T> {
+    let shape: serde_json::Value =
+        serde_json::from_slice(bytes).map_err(|_| anyhow::anyhow!("矩阵格式错误"))?;
+    ensure!(
+        shape
+            .get("cells")
+            .and_then(|v| v.as_array())
+            .is_some_and(|rows| rows
+                .iter()
+                .all(|row| row.get("sample").is_some_and(|s| s.is_object()))),
+        "矩阵必须按字段名填写"
+    );
+    drop(shape);
+    serde_json::from_slice(bytes)
+        .map_err(|e| anyhow::anyhow!("矩阵格式错误，第 {} 行第 {} 列", e.line(), e.column()))
+}
+
 fn assess<'a>(root: &Path, subject: &'a str, digest: String, quality: &'a str) -> Assessment<'a> {
     let mut row = Assessment {
         subject,
@@ -185,16 +203,27 @@ fn assess<'a>(root: &Path, subject: &'a str, digest: String, quality: &'a str) -
         ensure!(file.is_file(), "缺全维矩阵 {folder}");
         Ok(fs::read(inside(root, &file)?)?)
     };
-    let result = (|| {
-        row.check(
-            &read("baseline")?,
-            serde_json::from_slice(&read("candidate")?)?,
-        )
-    })();
+    let result = (|| row.check(&read("baseline")?, parse(&read("candidate")?)?))();
     if let Err(e) = result {
         row.issues.push(e.to_string());
     }
     row
+}
+
+pub(super) fn engine_digest() -> Result<String> {
+    let mut exe = fs::File::open(std::env::current_exe()?)?;
+    let mut h = Sha256::new();
+    std::io::copy(&mut exe, &mut h)?;
+    Ok(format!("{:x}", h.finalize()))
+}
+
+pub(super) fn tool_digest(engine: &str, s: &receipt::Status, hash: Option<&str>) -> Result<String> {
+    let digest = Sha256::digest(serde_json::to_vec(&(
+        engine,
+        &s.classification.evidence_sha256,
+        hash,
+    ))?);
+    Ok(format!("{digest:x}"))
 }
 
 pub(super) fn run(
@@ -217,9 +246,7 @@ pub(super) fn run(
         .iter()
         .map(|t| receipt::status(root, r, t, hash.as_deref()))
         .collect::<Result<Vec<_>>>()?;
-    let mut exe = fs::File::open(std::env::current_exe()?)?;
-    let mut h = Sha256::new();
-    std::io::copy(&mut exe, &mut h)?;
+    let engine = engine_digest()?;
     let quality = if !crate::self_test(isolated) {
         "fail"
     } else if !isolated {
@@ -227,14 +254,10 @@ pub(super) fn run(
     } else {
         "pass"
     };
-    let mut rows = vec![assess(
-        root,
-        "@heng",
-        format!("{:x}", h.finalize()),
-        quality,
-    )];
+    let mut rows = vec![assess(root, "@heng", engine.clone(), quality)];
     for s in &statuses {
-        let quality = if s.note.is_some()
+        let quality = if (hash.is_some() && !s.private_examined)
+            || s.note.is_some()
             || !s.current
             || !s.classification_current
             || s.classification.layer == Layer::InsufficientEvidence
@@ -243,11 +266,12 @@ pub(super) fn run(
         } else {
             s.verdict.as_str()
         };
-        let digest = Sha256::digest(serde_json::to_vec(&(
-            &s.classification.evidence_sha256,
-            &hash,
-        ))?);
-        rows.push(assess(root, &s.tool_id, format!("{digest:x}"), quality));
+        rows.push(assess(
+            root,
+            &s.tool_id,
+            tool_digest(&engine, s, hash.as_deref())?,
+            quality,
+        ));
     }
     let accepted = rows.iter().all(|row| row.issues.is_empty());
     let improved = accepted && rows.iter().any(|row| row.global_gain);

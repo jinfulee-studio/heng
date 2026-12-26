@@ -59,6 +59,7 @@ impl Exam<'_> {
             }
             cases.push(c);
         }
+        let _span = crate::capture::span(0);
         let mut marks = vec![];
         for c in &cases {
             let raw = match self.runs.entry(c.input.clone()) {

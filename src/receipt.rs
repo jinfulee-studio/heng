@@ -220,6 +220,8 @@ pub struct Status {
     pub reasons: Vec<String>,
     #[serde(skip)]
     pub current: bool,
+    #[serde(skip)]
+    pub private_examined: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub note: Option<&'static str>,
     pub source_sha256: Option<String>,
@@ -245,6 +247,7 @@ pub fn status(root: &Path, r: &Registry, t: &Tool, private_hash: Option<&str>) -
     let classification = registered(&t.id, t.facts.as_ref(), version.as_ref());
     let mut classification_current = false;
     let mut current = false;
+    let mut private_examined = false;
     let mut note = None;
     let mut reasons = vec![];
     let mut verdict = "unexamined".to_string();
@@ -256,6 +259,7 @@ pub fn status(root: &Path, r: &Registry, t: &Tool, private_hash: Option<&str>) -
         .and_then(|bytes| serde_json::from_slice::<Receipt<serde_json::Value>>(&bytes).ok())
     {
         if let Some(p) = &old.private {
+            private_examined = private_hash == Some(p.sha256.as_str());
             match private_hash {
                 None => note = Some("含私有考题，本机没有复算"),
                 Some(hash) if hash != p.sha256 => reasons.push("私有考题变了".into()),
@@ -296,6 +300,7 @@ pub fn status(root: &Path, r: &Registry, t: &Tool, private_hash: Option<&str>) -
         classification_current,
         verdict,
         current,
+        private_examined,
         note,
         reasons,
         source_sha256,

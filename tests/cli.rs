@@ -228,3 +228,40 @@ fn acceptance_requires_engine_and_tool_and_never_runs_the_tool() {
     assert_eq!(r["subjects"][1]["subject"], "demo");
     assert!(!tmp.path().join("evals/heng/results").exists());
 }
+
+#[test]
+fn public_exam_is_not_a_private_exam() {
+    let tmp = demo();
+    let root = tmp.path();
+    let dir = tempfile::tempdir().unwrap();
+    assert_eq!(heng(root, &["exam", "demo"], 0)["verdict"], "limited");
+    let private = dir.path().to_str().unwrap();
+    let status = heng(root, &["status", "--private", private], 0);
+    assert_eq!(status[0]["verdict"], "limited");
+    let result = heng(root, &["accept", "demo", "--private", private], 1);
+    assert_eq!(result["subjects"][1]["quality"], "unverified");
+}
+
+#[test]
+fn capture_requires_isolation_and_never_saves_a_receipt() {
+    let tmp = demo();
+    let out = Command::new(env!("CARGO_BIN_EXE_heng"))
+        .current_dir(tmp.path())
+        .args(["capture", "demo", "--rounds", "1"])
+        .output()
+        .unwrap();
+    assert!(!tmp.path().join("evals/heng/results").exists());
+    if out.status.code() == Some(2) {
+        assert!(String::from_utf8_lossy(&out.stderr).contains("自动测量需要断网"));
+        return;
+    }
+    assert!(out.status.success());
+    let data: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(data["verdicts"][0], "limited");
+    assert_eq!(data["layers"].as_array().unwrap().len(), 4);
+    assert_eq!(data["calls"][0][0], 1);
+    for layer in data["layers"].as_array().unwrap() {
+        assert_eq!(layer["raw_us"][0], layer["p95_us"]);
+        assert_eq!(layer["p50_us"], layer["p95_us"]);
+    }
+}

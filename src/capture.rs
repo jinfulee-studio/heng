@@ -1,0 +1,93 @@
+//! Only aggregate elapsed time and counts. Never store arguments, outputs or questions.
+use crate::{
+    acceptance, examine, receipt,
+    registry::{Kind, Registry},
+    selfcheck,
+};
+use anyhow::{ensure, Result};
+use serde_json::json;
+use std::{
+    cell::Cell,
+    path::Path,
+    time::{Duration, Instant},
+};
+
+type Totals = [(Duration, u64); 3];
+thread_local! {static ACTIVE: Cell<Option<Totals>> = const { Cell::new(None) };}
+
+pub(super) struct Span(usize, Instant);
+pub(super) fn span(i: usize) -> Option<Span> {
+    ACTIVE.with(|v| v.get().map(|_| Span(i, Instant::now())))
+}
+impl Drop for Span {
+    fn drop(&mut self) {
+        ACTIVE.with(|v| {
+            if let Some(mut t) = v.get() {
+                t[self.0].0 += self.1.elapsed();
+                t[self.0].1 += 1;
+                v.set(Some(t));
+            }
+        });
+    }
+}
+
+pub(super) fn run(
+    root: &Path,
+    r: &Registry,
+    id: Option<&str>,
+    rounds: u16,
+    isolated: bool,
+) -> Result<u8> {
+    ensure!(isolated, "自动测量需要断网");
+    let engine = acceptance::engine_digest()?;
+    let tool = id.map(|name| r.tool(name)).transpose()?;
+    let digest = if let Some(t) = tool {
+        ensure!(
+            matches!(t.kind, Kind::Judge | Kind::Number) && t.usage != "irreversible",
+            "只支持可逆的判断或计数工具"
+        );
+        let status = receipt::status(root, r, t, None)?;
+        acceptance::tool_digest(&engine, &status, None)?
+    } else {
+        engine
+    };
+    let mut times: [Vec<u128>; 4] = Default::default();
+    let mut counts = vec![];
+    let mut verdicts = vec![];
+    for _ in 0..rounds {
+        ACTIVE.with(|v| v.set(Some(Totals::default())));
+        let start = Instant::now();
+        let result = selfcheck::check(true).and_then(|_| {
+            if let Some(t) = tool {
+                ACTIVE.with(|v| v.set(Some(Totals::default())));
+                examine(root, r, t, true, None).map(|x| x.verdict)
+            } else {
+                Ok(crate::judge::Verdict::Pass)
+            }
+        });
+        let elapsed = start.elapsed();
+        let totals = ACTIVE.with(Cell::take).unwrap();
+        verdicts.push(result?);
+        times[0].push(elapsed.as_micros());
+        counts.push(totals.map(|(_, n)| n));
+        for (i, (duration, _)) in totals.into_iter().enumerate() {
+            times[i + 1].push(duration.as_micros());
+        }
+    }
+    let layers = ["global", "module", "component", "atom"]
+        .into_iter()
+        .zip(times)
+        .map(|(layer, raw)| {
+            let mut sorted = raw.clone();
+            sorted.sort_unstable();
+            let rank = |p: usize| sorted[(sorted.len() * p).div_ceil(100) - 1];
+            json!({"layer":layer,"raw_us":raw,"p50_us":rank(50),"p95_us":rank(95)})
+        })
+        .collect::<Vec<_>>();
+    println!(
+        "{}",
+        json!({"subject":id.unwrap_or("@heng"),"candidate_sha256":digest,"rounds":rounds,
+        "verdicts":verdicts,"layers":layers,"calls":counts,"scope":"exam-driver","isolated":true})
+    );
+    Ok(0)
+}
