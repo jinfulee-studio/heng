@@ -75,3 +75,7 @@ cargo test --locked
 ```
 
 [MIT 许可证](LICENSE)
+
+## 综合验收与批量分类
+
+用 `heng accept --json` 同时核对衡台自考、当前工具的质量回执和[全链路对照矩阵](docs/acceptance.md)。缺证不会通过。用 `heng classify --batch facts.json --json` 一次分类非空事实数组，保留原顺序和重复项，遇到格式错误整批拒绝。

@@ -195,3 +195,36 @@ fn old_registrations_and_receipts_are_read_but_never_assume_publicity() {
         assert_eq!(row["verdict"], "limited");
     }
 }
+
+#[test]
+fn batch_keeps_order_duplicates_and_unknowns() {
+    let tmp = demo();
+    let input = tmp.path().join("input.json");
+    let args = ["classify", "--batch", input.to_str().unwrap()];
+    fs::write(&input, r#"[{},{"private_history":true},{}]"#).unwrap();
+    let rows = heng(tmp.path(), &args, 0);
+    assert_eq!(rows.as_array().unwrap().len(), 3);
+    assert_eq!(rows[0], rows[2]);
+    assert_eq!(rows[0]["visibility"], "pending");
+    assert_eq!(rows[1]["visibility"], "private");
+    for invalid in ["[]", r#"[{},{"bad":false}]"#] {
+        fs::write(&input, invalid).unwrap();
+        let result = Command::new(env!("CARGO_BIN_EXE_heng"))
+            .args(args)
+            .output()
+            .unwrap();
+        assert_eq!(result.status.code(), Some(2));
+        assert!(result.stdout.is_empty());
+    }
+}
+
+#[test]
+fn acceptance_requires_engine_and_tool_and_never_runs_the_tool() {
+    let tmp = demo();
+    let r = heng(tmp.path(), &["accept", "demo"], 1);
+    assert_eq!(r["accepted"], false);
+    assert_eq!(r["improved"], false);
+    assert_eq!(r["subjects"][0]["subject"], "@heng");
+    assert_eq!(r["subjects"][1]["subject"], "demo");
+    assert!(!tmp.path().join("evals/heng/results").exists());
+}
