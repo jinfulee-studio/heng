@@ -1,0 +1,6 @@
+{"id":"ready","input":"ready.txt","expect":"pass","fault":"ready","source":"synthetic","sampling":"picked","by":"demo-reviewer","against":"fba1cd1fee8042d9584f6bbd25b20b5f8907409508ba269821927cac2b13da5d"}
+{"id":"stopped","input":"stopped.txt","expect":"fail","fault":"stopped","source":"synthetic","sampling":"picked","by":"demo-reviewer","against":"fba1cd1fee8042d9584f6bbd25b20b5f8907409508ba269821927cac2b13da5d"}
+{"id":"empty","input":"","expect":"unknown","fault":"empty","source":"synthetic","sampling":"picked","by":"demo-reviewer","against":"fba1cd1fee8042d9584f6bbd25b20b5f8907409508ba269821927cac2b13da5d"}
+{"id":"unreadable","input":"unreadable.txt","expect":"unknown","fault":"unreadable","source":"synthetic","sampling":"picked","by":"demo-reviewer","against":"fba1cd1fee8042d9584f6bbd25b20b5f8907409508ba269821927cac2b13da5d"}
+{"id":"crash","input":"crash.txt","expect":"unknown","fault":"crash","source":"synthetic","sampling":"picked","by":"demo-reviewer","against":"fba1cd1fee8042d9584f6bbd25b20b5f8907409508ba269821927cac2b13da5d"}
+{"id":"missing_dependency","input":"missing_dependency.txt","expect":"unknown","fault":"missing_dependency","source":"synthetic","sampling":"picked","by":"demo-reviewer","against":"fba1cd1fee8042d9584f6bbd25b20b5f8907409508ba269821927cac2b13da5d"}

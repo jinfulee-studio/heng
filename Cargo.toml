@@ -1,0 +1,30 @@
+[package]
+name = "heng-engine"
+version = "1.0.0"
+edition = "2021"
+rust-version = "1.89"
+license = "MIT"
+repository = "https://github.com/jinfulee-studio/heng"
+description = "衡台 · 按用途验收命令行工具，核对验收结果是否仍然有效"
+include = [
+    "src/**/*.rs", "tests/**/*.rs", "configs/heng.json", "docs/*.md",
+    "examples/*.sh", "evals/heng/demo/*", "README.md", "LICENSE*",
+    "Cargo.toml", "Cargo.lock",
+]
+
+[lib]
+name = "heng_engine"
+
+[[bin]]
+name = "heng"
+path = "src/main.rs"
+
+[dependencies]
+anyhow = "1"
+clap = { version = "4", features = ["derive"] }
+libc = "0.2"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+tempfile = "3"
+time = { version = "0.3", features = ["formatting"] }

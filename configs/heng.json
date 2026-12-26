@@ -1,0 +1,38 @@
+{
+  "schema": "heng/v1",
+  "name": {"zh": "衡台", "en": "Heng", "command": "heng"},
+  "standard_doc": "docs/standard.md",
+  "standard_version": 1,
+  "uses": {
+    "irreversible": {"miss": 0.01, "false_alarm": 0.01, "why": "示例中操作无法撤销，要求最严格。"},
+    "guarded": {"miss": 0.05, "false_alarm": 0.05, "why": "示例中拦截结果由人复核。"},
+    "remind": {"miss": 0.10, "false_alarm": 0.10, "why": "示例中工具只显示提示。"}
+  },
+  "tools": [
+    {
+      "id": "demo",
+      "kind": "judge",
+      "decides": "根据一行状态记录，判断服务是否就绪。",
+      "use": "remind",
+      "sources": ["examples/check.sh"],
+      "run": ["sh", "{root}/examples/check.sh", "{case}"],
+      "unknown": {"exit_codes": [2]},
+      "deterministic": true,
+      "author": "demo-author",
+      "owner": "demo-maintainer",
+      "facts": {
+        "independent_use": true,
+        "independent_version": true,
+        "stable_interface": true,
+        "independent_test": true,
+        "reusable": true,
+        "single_operation": true,
+        "sensitive_data": false,
+        "private_dependencies": false,
+        "private_rules": false,
+        "private_history": false
+      },
+      "exam": "evals/heng/demo/cases.jsonl"
+    }
+  ]
+}
