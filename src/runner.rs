@@ -28,14 +28,25 @@ impl Run {
     }
 }
 
-fn sandbox(cwd: &Path, hidden: &[PathBuf]) -> Command {
+fn sandbox(cwd: &Path, hidden: &[PathBuf], builtin: bool) -> Command {
     let mut cmd = Command::new("bwrap");
-    cmd.args(["--unshare-all", "--die-with-parent"])
-        .args(["--ro-bind", "/", "/"])
-        .args(["--dev", "/dev", "--proc", "/proc"])
-        .arg("--bind")
-        .arg(cwd)
-        .arg(cwd);
+    cmd.args(["--unshare-all", "--die-with-parent"]);
+    // 只有内置脚本走最小只读文件树。自定义搜索路径或外部工具保留原有视图。
+    let path = std::env::var_os("PATH").unwrap_or_default();
+    if builtin
+        && std::env::split_paths(&path).all(|p| p.starts_with("/usr") || p == Path::new("/bin"))
+    {
+        for dir in ["/usr", "/bin", "/lib", "/lib64"] {
+            cmd.args(["--ro-bind-try", dir, dir]);
+        }
+        for dev in ["/dev/null", "/dev/urandom"] {
+            cmd.args(["--dev-bind", dev, dev]);
+        }
+    } else {
+        cmd.args(["--ro-bind", "/", "/"])
+            .args(["--dev", "/dev", "--proc", "/proc"]);
+    }
+    cmd.arg("--bind").arg(cwd).arg(cwd);
     for path in hidden {
         if path.is_file() {
             cmd.args(["--ro-bind", "/dev/null"]).arg(path);
@@ -61,7 +72,7 @@ fn clean(cmd: &mut Command, cwd: &Path) {
 
 pub fn network_isolated() -> bool {
     let Ok(dir) = tempdir() else { return false };
-    let mut probe = sandbox(dir.path(), &[]);
+    let mut probe = sandbox(dir.path(), &[], false);
     clean(&mut probe, dir.path());
     probe
         .arg("/bin/true")
@@ -144,7 +155,7 @@ fn bytes(mut f: fs::File) -> Result<Vec<u8>> {
 fn execute(argv: &[String], cwd: &Path, isolated: Isolation, limit: Duration) -> Result<Run> {
     let _span = crate::capture::span(2);
     let (mut cmd, args) = match isolated {
-        Some(hidden) => (sandbox(cwd, hidden), argv),
+        Some(hidden) => (sandbox(cwd, hidden, argv[0] == "sh"), argv),
         None => (Command::new(&argv[0]), &argv[1..]),
     };
     cmd.args(args);
@@ -432,7 +443,7 @@ pub fn legacy(root: &Path, tool: &Tool, isolated: Isolation) -> Vec<LegacyIssue>
 #[test]
 fn sandbox_masks_directories_after_binding_work() {
     let hidden = [PathBuf::from("/repo/evals/heng"), PathBuf::from("/private")];
-    let cmd = sandbox(Path::new("/work"), &hidden);
+    let cmd = sandbox(Path::new("/work"), &hidden, false);
     let args: Vec<_> = cmd.get_args().map(|s| s.to_str().unwrap()).collect();
     assert!(args.contains(&"--unshare-all"));
     assert!(args.ends_with(&[

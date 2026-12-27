@@ -346,7 +346,7 @@ pub fn check(isolated: bool) -> Result<()> {
     let suite = Suite::new(dir.path(), isolated)?;
     std::thread::scope(|s| {
         let numbers = s.spawn(crate::capture::worker(|| {
-            suite.numbers().context("报数自考")
+            suite.numbers().context("报数自考：精确计数器")
         }));
         let judges = s.spawn(crate::capture::worker(|| {
             suite.judges().context("判定自考")

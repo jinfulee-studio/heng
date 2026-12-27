@@ -16,42 +16,36 @@ pub(super) type Totals = [(Duration, u64); 3];
 thread_local! {static ACTIVE: Cell<Option<Totals>> = const { Cell::new(None) };}
 
 pub(super) fn worker<F: FnOnce() -> Result<()>>(f: F) -> impl FnOnce() -> Result<Option<Totals>> {
-    let enabled = ACTIVE.with(|v| v.get().is_some());
+    let enabled = ACTIVE.get().is_some();
     move || {
-        ACTIVE.with(|v| v.set(enabled.then(Totals::default)));
+        ACTIVE.set(enabled.then(Totals::default));
         let result = f();
-        let totals = ACTIVE.with(Cell::take);
+        let totals = ACTIVE.take();
         result.map(|_| totals)
     }
 }
 
 pub(super) fn collect(child: Option<Totals>) {
-    if let Some(child) = child {
-        ACTIVE.with(|v| {
-            if let Some(mut t) = v.get() {
-                for ((us, n), (elapsed, count)) in t.iter_mut().zip(child) {
-                    *us += elapsed;
-                    *n += count;
-                }
-                v.set(Some(t));
-            }
-        });
+    if let (Some(mut t), Some(child)) = (ACTIVE.get(), child) {
+        for ((us, n), (elapsed, count)) in t.iter_mut().zip(child) {
+            *us += elapsed;
+            *n += count;
+        }
+        ACTIVE.set(Some(t));
     }
 }
 
 pub(super) struct Span(usize, Instant);
 pub(super) fn span(i: usize) -> Option<Span> {
-    ACTIVE.with(|v| v.get().map(|_| Span(i, Instant::now())))
+    ACTIVE.get().map(|_| Span(i, Instant::now()))
 }
 impl Drop for Span {
     fn drop(&mut self) {
-        ACTIVE.with(|v| {
-            if let Some(mut t) = v.get() {
-                t[self.0].0 += self.1.elapsed();
-                t[self.0].1 += 1;
-                v.set(Some(t));
-            }
-        });
+        if let Some(mut t) = ACTIVE.get() {
+            t[self.0].0 += self.1.elapsed();
+            t[self.0].1 += 1;
+            ACTIVE.set(Some(t));
+        }
     }
 }
 
@@ -82,11 +76,11 @@ pub(super) fn run(
     let mut counts = vec![];
     let mut verdicts = vec![];
     for _ in 0..rounds {
-        ACTIVE.with(|v| v.set(Some(Totals::default())));
+        ACTIVE.set(Some(Totals::default()));
         let start = Instant::now();
         let result = selfcheck::check(true).and_then(|_| {
             if let Some(t) = tool {
-                ACTIVE.with(|v| v.set(Some(Totals::default())));
+                ACTIVE.set(Some(Totals::default()));
                 let exam = examine(root, r, t, true, None)?;
                 ensure!(
                     Some(&exam.classification.evidence_sha256) == expected.as_ref(),
@@ -98,7 +92,7 @@ pub(super) fn run(
             }
         });
         let elapsed = start.elapsed();
-        let totals = ACTIVE.with(Cell::take).unwrap();
+        let totals = ACTIVE.take().unwrap();
         verdicts.push(result?);
         ensure!(
             totals.iter().all(|(d, n)| *n > 0 && d.as_micros() > 0),
@@ -130,7 +124,7 @@ pub(super) fn run(
 
 #[test]
 fn worker_timings_are_added_to_the_calling_thread() {
-    ACTIVE.with(|v| v.set(Some(Totals::default())));
+    ACTIVE.set(Some(Totals::default()));
     for _ in 0..2 {
         collect(
             std::thread::spawn(worker(|| {
@@ -142,5 +136,5 @@ fn worker_timings_are_added_to_the_calling_thread() {
             .unwrap(),
         );
     }
-    assert_eq!(ACTIVE.with(Cell::take).unwrap()[1].1, 2);
+    assert_eq!(ACTIVE.take().unwrap()[1].1, 2);
 }

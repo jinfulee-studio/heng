@@ -18,12 +18,11 @@ fn parent_pid(pid: i32) -> Option<i32> {
     let stat = fs::read(format!("/proc/{pid}/stat")).ok()?;
     // 进程名可以含空格、右括号或非 UTF-8 字节。最后一个右括号之后依次为状态和父进程号。
     let fields = stat.rsplit(|&b| b == b')').next()?;
-    std::str::from_utf8(fields)
+    let parent = std::str::from_utf8(fields)
         .ok()?
         .split_whitespace()
-        .nth(1)?
-        .parse()
-        .ok()
+        .nth(1)?;
+    parent.parse().ok()
 }
 
 // Linux 容器的 PID 1 可能不会回收孤儿。每次命令结束即回收同组后代，避免多轮自考耗尽进程数。
@@ -146,11 +145,8 @@ pub(super) fn kill_descendants(root: i32) {
             scan(root, stop);
             break;
         };
-        todo.extend(
-            children
-                .into_iter()
-                .filter(|&id| id > 1 && stop(parent, id)),
-        );
+        let live = children.into_iter().filter(|&id| id > 1);
+        todo.extend(live.filter(|&id| stop(parent, id)));
     }
     for fd in stopped.iter().rev() {
         signal(fd, libc::SIGKILL);
