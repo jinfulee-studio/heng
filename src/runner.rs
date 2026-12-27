@@ -28,22 +28,30 @@ impl Run {
     }
 }
 
-fn sandbox(cwd: &Path, hidden: &[PathBuf]) -> Command {
+fn sandbox(cwd: &Path, hidden: &[PathBuf], builtin: bool) -> Command {
     let mut cmd = Command::new("bwrap");
-    cmd.args([
-        "--unshare-all",
-        "--die-with-parent",
-        "--ro-bind",
-        "/",
-        "/",
-        "--dev",
-        "/dev",
-        "--proc",
-        "/proc",
-        "--bind",
-    ])
-    .arg(cwd)
-    .arg(cwd);
+    cmd.args(["--unshare-all", "--die-with-parent"]);
+    // 只有内置脚本走最小只读文件树。自定义搜索路径或外部工具保留原有视图。
+    let path = std::env::var_os("PATH").unwrap_or_default();
+    let mut paths = std::env::split_paths(&path);
+    if builtin && paths.all(|p| p.starts_with("/usr") || p == Path::new("/bin")) {
+        // 内置题目只同步执行子命令，无后台任务。每轮仍使用独立的 PID 命名空间。
+        cmd.args(["--as-pid-1", "--ro-bind", "/usr", "/usr"]);
+        for dir in ["/bin", "/lib", "/lib64"] {
+            let alias = format!("usr{dir}");
+            if fs::read_link(dir).is_ok_and(|p| p == Path::new(&alias)) {
+                cmd.args(["--symlink", &alias, dir]);
+            } else {
+                cmd.args(["--ro-bind-try", dir, dir]);
+            }
+        }
+        cmd.args(["--dev-bind", "/dev/null", "/dev/null"]);
+        cmd.args(["--dev-bind", "/dev/urandom", "/dev/urandom"]);
+    } else {
+        cmd.args(["--ro-bind", "/", "/"])
+            .args(["--dev", "/dev", "--proc", "/proc"]);
+    }
+    cmd.arg("--bind").arg(cwd).arg(cwd);
     for path in hidden {
         if path.is_file() {
             cmd.args(["--ro-bind", "/dev/null"]).arg(path);
@@ -69,7 +77,7 @@ fn clean(cmd: &mut Command, cwd: &Path) {
 
 pub fn network_isolated() -> bool {
     let Ok(dir) = tempdir() else { return false };
-    let mut probe = sandbox(dir.path(), &[]);
+    let mut probe = sandbox(dir.path(), &[], false);
     clean(&mut probe, dir.path());
     probe
         .arg("/bin/true")
@@ -115,6 +123,8 @@ fn spawn(cmd: &mut Command, limit: Duration) -> Result<i32, String> {
 
 fn wait(child: &mut Child, limit: Duration) -> Result<i32, String> {
     let start = Instant::now();
+    #[cfg(target_os = "linux")]
+    linux::wait_exit(child.id() as i32, limit);
     loop {
         match child.try_wait() {
             Ok(Some(status)) => {
@@ -133,12 +143,7 @@ fn wait(child: &mut Child, limit: Duration) -> Result<i32, String> {
             result => {
                 stop(child);
                 let _ = child.wait();
-                return Err(if result.is_err() {
-                    "等待失败"
-                } else {
-                    "超时"
-                }
-                .into());
+                return Err(result.map_or("等待失败", |_| "超时").into());
             }
         }
     }
@@ -153,34 +158,23 @@ fn bytes(mut f: fs::File) -> Result<Vec<u8>> {
 }
 
 fn execute(argv: &[String], cwd: &Path, isolated: Isolation, limit: Duration) -> Result<Run> {
-    let mut cmd = if let Some(hidden) = isolated {
-        let mut wrapper = sandbox(cwd, hidden);
-        // 包装器自身启动失败不能被判为拦截。
-        wrapper
-            .args([
-                "/bin/sh",
-                "-c",
-                r#"printf 'heng-started' >&2; exec "$@""#,
-                "heng",
-            ])
-            .arg(&argv[0]);
-        wrapper
-    } else {
-        Command::new(&argv[0])
+    let _span = crate::capture::span(2);
+    let (mut cmd, args) = match isolated {
+        Some(hidden) => (sandbox(cwd, hidden, argv[0] == "sh"), argv),
+        None => (Command::new(&argv[0]), &argv[1..]),
     };
+    cmd.args(args);
     clean(&mut cmd, cwd);
     let out = tempfile::tempfile()?;
     let err = tempfile::tempfile()?;
-    cmd.args(&argv[1..])
-        .stdout(out.try_clone()?)
-        .stderr(err.try_clone()?);
+    cmd.stdout(out.try_clone()?).stderr(err.try_clone()?);
     let code = spawn(&mut cmd, limit);
     let mut stderr = bytes(err)?;
     if isolated.is_some() && code.is_ok() {
-        let Some(data) = stderr.strip_prefix(b"heng-started") else {
+        if !stderr.starts_with(b"heng-started") {
             return Ok(Run::error("隔离程序起不来"));
-        };
-        stderr = data.to_vec();
+        }
+        stderr.drain(..b"heng-started".len());
     }
     Ok(Run {
         code,
@@ -224,15 +218,20 @@ pub fn expand(args: &[String], root: &Path, work: &Path, input: &Path) -> Vec<St
         .collect()
 }
 
+// 只有内置自考脚本可直接报告启动。外部命令及旧测试始终逐参数传给固定包装器。
+fn launch(args: &mut Vec<String>, builtin: bool) {
+    const START: &str = "printf heng-started >&2; ";
+    if builtin && matches!(&args[..], [sh, flag, _, ..] if sh == "sh" && flag == "-c") {
+        args[2].insert_str(0, START);
+    } else {
+        let script = format!(r#"{START}exec "$@""#);
+        args.splice(..0, ["/bin/sh".into(), "-c".into(), script, "heng".into()]);
+    }
+}
+
 pub fn runs(root: &Path, tool: &Tool, c: &Case, isolated: Isolation) -> Result<Vec<Run>> {
-    runs_from(
-        root,
-        tool,
-        tool.input(root, c)?.as_deref(),
-        isolated,
-        None,
-        None,
-    )
+    let input = tool.input(root, c)?;
+    runs_from(root, tool, input.as_deref(), isolated, None, None)
 }
 
 pub fn runs_from(
@@ -243,15 +242,19 @@ pub fn runs_from(
     deadline: Option<Instant>,
     self_check_seeds: Option<[u8; 3]>,
 ) -> Result<Vec<Run>> {
+    let _span = crate::capture::span(1);
     let tmp = tempdir()?;
     let work = tmp.path().join("work");
-    let input = match &src {
+    let input = match src {
         Some(f) if f.is_file() => work.join(f.file_name().unwrap()),
         _ => work.clone(),
     };
     let mut args = expand(&tool.run, root, &work, &input);
+    if isolated.is_some() {
+        launch(&mut args, deadline.is_some());
+    }
     let argc = args.len();
-    let mut results = Vec::new();
+    let mut results = Vec::with_capacity(3);
     for i in 0..3 {
         if let Some(seeds) = self_check_seeds {
             args.truncate(argc);
@@ -264,15 +267,11 @@ pub fn runs_from(
         }
         let mut limit = Duration::from_secs(tool.timeout_sec);
         if let Some(end) = deadline {
-            limit = limit.min(
-                end.checked_duration_since(Instant::now())
-                    .context("自考超时")?,
-            );
+            let left = end.checked_duration_since(Instant::now());
+            limit = limit.min(left.context("自考超时")?);
         }
-        results.push(
-            execute(&args, &work, isolated, limit)
-                .unwrap_or_else(|_| Run::error("无法读取运行输出")),
-        );
+        let run = execute(&args, &work, isolated, limit);
+        results.push(run.unwrap_or_else(|_| Run::error("无法读取运行输出")));
         if work.exists() {
             fs::remove_dir_all(&work)?;
         }
@@ -401,7 +400,10 @@ fn legacy_run(
         };
         fs::write(target, fake)?;
     }
-    let argv = expand(cmd, repo, repo, repo);
+    let mut argv = expand(cmd, repo, repo, repo);
+    if isolated.is_some() {
+        launch(&mut argv, false);
+    }
     let mut hidden = isolated.unwrap_or_default().to_vec();
     let copied = repo.join("evals/heng");
     if copied.is_dir() {
@@ -446,9 +448,10 @@ pub fn legacy(root: &Path, tool: &Tool, isolated: Isolation) -> Vec<LegacyIssue>
 #[test]
 fn sandbox_masks_directories_after_binding_work() {
     let hidden = [PathBuf::from("/repo/evals/heng"), PathBuf::from("/private")];
-    let cmd = sandbox(Path::new("/work"), &hidden);
+    let cmd = sandbox(Path::new("/work"), &hidden, false);
     let args: Vec<_> = cmd.get_args().map(|s| s.to_str().unwrap()).collect();
     assert!(args.contains(&"--unshare-all"));
+    assert!(!args.contains(&"--as-pid-1"));
     assert!(args.ends_with(&[
         "--bind",
         "/work",
@@ -459,4 +462,81 @@ fn sandbox_masks_directories_after_binding_work() {
         "/private",
         "--"
     ]));
+}
+
+#[test]
+fn only_builtin_self_checks_share_the_launch_shell() {
+    let original = ["sh", "-c", "printf '%s' \"$1\"", "self", "two words; $HOME"].map(String::from);
+    let mut tool = original.to_vec();
+    launch(&mut tool, false);
+    assert_eq!(&tool[4..], original);
+    let mut builtin = original.to_vec();
+    launch(&mut builtin, true);
+    assert_eq!(&builtin[3..], &original[3..]);
+    assert_eq!(
+        builtin[2],
+        format!("printf heng-started >&2; {}", original[2])
+    );
+    let mut other = vec!["true".to_owned()];
+    launch(&mut other, true);
+    assert_eq!(other[4], "true");
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn builtin_mounts_preserve_system_layout_and_process_limits() {
+    // Run with a fixed search path without changing other test threads.
+    const NAME: &str = "runner::builtin_mounts_preserve_system_layout_and_process_limits";
+    if std::env::var_os("HENG_TEST_BUILTIN_CHILD").is_none() {
+        for path in ["/usr/bin:/bin", "/custom:/usr/bin:/bin"] {
+            let output = Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", NAME])
+                .env("HENG_TEST_BUILTIN_CHILD", "1")
+                .env("PATH", path)
+                .output()
+                .unwrap();
+            assert!(output.status.success(), "{output:?}");
+            assert!(String::from_utf8_lossy(&output.stdout).contains("1 passed"));
+        }
+        return;
+    }
+    let dir = tempdir().unwrap();
+    let cwd = dir.path();
+    let cmd = sandbox(cwd, &[], true);
+    let args: Vec<_> = cmd.get_args().map(|s| s.to_str().unwrap()).collect();
+    assert!(args.contains(&"--unshare-all") && args.contains(&"--die-with-parent"));
+    if std::env::var("PATH").unwrap().starts_with("/custom:") {
+        assert!(!args.contains(&"--as-pid-1"));
+        return;
+    }
+    assert!(args.contains(&"--as-pid-1"));
+    for path in ["/bin", "/lib", "/lib64"] {
+        let alias = format!("usr{path}");
+        let wanted = if fs::read_link(path).is_ok_and(|p| p == Path::new(&alias)) {
+            ["--symlink", &alias, path]
+        } else {
+            ["--ro-bind-try", path, path]
+        };
+        assert!(args.windows(3).any(|w| w == wanted));
+    }
+    if !network_isolated() {
+        return;
+    }
+    for (body, expected) in [
+        (
+            "test $$ -eq 1 && test ! -d /proc/self && test -r /dev/urandom && /bin/sh -c 'exit 0'",
+            Ok(0),
+        ),
+        ("exit 2", Ok(2)),
+        ("exit 137", Err("被信号终止")),
+        ("sleep 4", Err("超时")),
+    ] {
+        let mut c = sandbox(cwd, &[], true);
+        clean(&mut c, cwd);
+        c.args(["sh", "-c", body]);
+        assert_eq!(
+            spawn(&mut c, Duration::from_secs(1)),
+            expected.map_err(String::from)
+        );
+    }
 }

@@ -1,6 +1,6 @@
 use std::collections::{BTreeMap, BTreeSet};
-use std::fs;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+use std::{fs, io};
 
 fn task_children(pid: i32) -> Option<Vec<i32>> {
     let mut ids = Vec::new();
@@ -18,12 +18,8 @@ fn parent_pid(pid: i32) -> Option<i32> {
     let stat = fs::read(format!("/proc/{pid}/stat")).ok()?;
     // 进程名可以含空格、右括号或非 UTF-8 字节。最后一个右括号之后依次为状态和父进程号。
     let fields = stat.rsplit(|&b| b == b')').next()?;
-    std::str::from_utf8(fields)
-        .ok()?
-        .split_whitespace()
-        .nth(1)?
-        .parse()
-        .ok()
+    let text = std::str::from_utf8(fields).ok()?;
+    text.split_whitespace().nth(1)?.parse().ok()
 }
 
 // Linux 容器的 PID 1 可能不会回收孤儿。每次命令结束即回收同组后代，避免多轮自考耗尽进程数。
@@ -57,9 +53,7 @@ pub(super) fn reap_group(pgid: i32) {
     while Instant::now() < deadline {
         // SAFETY: 只接管这一组，不能截走并发运行的其他考题的退出状态。
         match unsafe { libc::waitpid(-pgid, std::ptr::null_mut(), libc::WNOHANG) } {
-            -1 if std::io::Error::last_os_error().kind() != std::io::ErrorKind::Interrupted => {
-                break
-            }
+            -1 if io::Error::last_os_error().kind() != io::ErrorKind::Interrupted => break,
             0 => std::thread::sleep(Duration::from_millis(1)),
             _ => (),
         }
@@ -71,14 +65,30 @@ fn signal(fd: &OwnedFd, sig: i32) -> bool {
     unsafe { libc::syscall(libc::SYS_pidfd_send_signal, fd.as_raw_fd(), sig, 0usize, 0) == 0 }
 }
 
+fn pidfd(pid: i32) -> Option<OwnedFd> {
+    let raw = unsafe { libc::syscall(libc::SYS_pidfd_open, pid, 0) } as i32;
+    // SAFETY: pidfd_open 成功返回仅由这里持有的新描述符。
+    (raw >= 0).then(|| unsafe { OwnedFd::from_raw_fd(raw) })
+}
+
+// 等待退出事件，不回收进程。旧内核或不支持 poll 时调用方仍可按原方式等待。
+pub(super) fn wait_exit(pid: i32, limit: std::time::Duration) {
+    let Some(fd) = pidfd(pid) else { return };
+    let mut event = libc::pollfd {
+        fd: fd.as_raw_fd(),
+        events: libc::POLLIN,
+        revents: 0,
+    };
+    let ms = limit.as_millis().min(i32::MAX as u128) as i32;
+    // SAFETY: 单个可写事件，fd 覆盖整个等待期。中断后回到原截止时间检查。
+    unsafe {
+        libc::poll(&mut event, 1, ms);
+    }
+}
+
 fn stop_child(parent: i32, pid: i32) -> Option<OwnedFd> {
     // 先固定进程再核对父子关系，扫描期间退出或被复用的编号不能指向别的任务。
-    let raw = unsafe { libc::syscall(libc::SYS_pidfd_open, pid, 0) } as i32;
-    if raw < 0 {
-        return None;
-    }
-    // SAFETY: pidfd_open 成功返回仅由这里持有的新描述符。
-    let fd = unsafe { OwnedFd::from_raw_fd(raw) };
+    let fd = pidfd(pid)?;
     (parent_pid(pid) == Some(parent) && signal(&fd, libc::SIGSTOP)).then_some(fd)
 }
 
@@ -118,11 +128,11 @@ fn scan(root: i32, mut visit: impl FnMut(i32, i32) -> bool) {
 pub(super) fn kill_descendants(root: i32) {
     let mut stopped = Vec::new();
     let mut stop = |parent, child| {
-        if let Some(fd) = stop_child(parent, child) {
-            stopped.push(fd);
-            return true;
-        }
-        false
+        let Some(fd) = stop_child(parent, child) else {
+            return false;
+        };
+        stopped.push(fd);
+        true
     };
     let mut todo = vec![root];
     while let Some(parent) = todo.pop() {
@@ -130,11 +140,8 @@ pub(super) fn kill_descendants(root: i32) {
             scan(root, stop);
             break;
         };
-        todo.extend(
-            children
-                .into_iter()
-                .filter(|&id| id > 1 && stop(parent, id)),
-        );
+        let live = children.into_iter().filter(|&id| id > 1);
+        todo.extend(live.filter(|&id| stop(parent, id)));
     }
     for fd in stopped.iter().rev() {
         signal(fd, libc::SIGKILL);

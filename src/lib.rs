@@ -1,3 +1,5 @@
+mod acceptance;
+mod capture;
 pub mod classification;
 mod judge;
 mod private;
@@ -24,6 +26,23 @@ enum Action {
     /// 用可手算的计数器和故障工具核对判卷程序
     #[command(name = "self")]
     Check,
+    /// 断网实测自考或指定只读工具的公开考试，不保存回执
+    Capture {
+        id: Option<String>,
+        #[arg(long,default_value_t=20,value_parser=clap::value_parser!(u16).range(1..=100))]
+        rounds: u16,
+    },
+    /// 综合验收衡台和指定工具（默认全部），核对质量与全链路开销
+    Accept {
+        /// 只验收衡台自身，不读取工具登记
+        #[arg(long, conflicts_with_all = ["id", "private"])]
+        engine_only: bool,
+        id: Option<String>,
+        #[arg(long)]
+        private: Option<PathBuf>,
+        #[arg(long)]
+        json: bool,
+    },
     /// 只跑指定工具，先自考再发回执
     Exam {
         id: String,
@@ -47,6 +66,9 @@ enum Action {
         /// 单份事实 JSON，可在登记或出题之前预判
         #[arg(long, conflicts_with = "id")]
         facts: Option<PathBuf>,
+        /// 一次读取多份事实组成的 JSON 数组，按原顺序返回
+        #[arg(long, conflicts_with_all = ["id","facts"])]
+        batch: Option<PathBuf>,
         #[arg(long)]
         json: bool,
     },
@@ -55,8 +77,10 @@ enum Action {
 pub fn run(args: HengArgs, root: Option<PathBuf>) -> u8 {
     #[cfg(target_os = "linux")]
     let _reaper = runner::linux::Reaper::enter();
-    let isolated =
-        matches!(args.action, Action::Check | Action::Exam { .. }) && runner::network_isolated();
+    let isolated = matches!(
+        args.action,
+        Action::Check | Action::Capture { .. } | Action::Exam { .. } | Action::Accept { .. }
+    ) && runner::network_isolated();
     dispatch(args.action, root, isolated).unwrap_or_else(|e| {
         eprintln!("heng {e:#}");
         2
@@ -96,10 +120,49 @@ fn dispatch(action: Action, root: Option<PathBuf>, isolated: bool) -> Result<u8>
         let facts = serde_json::from_slice(&bytes).context("分类事实格式错误")?;
         return print_classification(&classification::classify(&facts), *json);
     }
+    if let Action::Classify {
+        batch: Some(file),
+        json,
+        ..
+    } = &action
+    {
+        let input: Vec<classification::Facts> = serde_json::from_slice(&std::fs::read(file)?)?;
+        anyhow::ensure!(!input.is_empty(), "批量事实不能为空");
+        let rows = input.iter().map(classification::classify);
+        if *json {
+            println!("{}", serde_json::to_string(&rows.collect::<Vec<_>>())?);
+        } else {
+            for row in rows {
+                println!("{row}");
+            }
+        }
+        return Ok(0);
+    }
     let root = root.context("找不到仓库根目录")?.canonicalize()?;
+    if let Action::Accept {
+        engine_only: true,
+        json,
+        ..
+    } = action
+    {
+        return acceptance::run(&root, None, None, None, isolated, json);
+    }
     let registry = Registry::load(&root)?;
     match action {
         Action::Check => unreachable!(),
+        Action::Capture { id, rounds } => {
+            capture::run(&root, &registry, id.as_deref(), rounds, isolated)
+        }
+        Action::Accept {
+            id, private, json, ..
+        } => acceptance::run(
+            &root,
+            Some(&registry),
+            id.as_deref(),
+            private.as_deref(),
+            isolated,
+            json,
+        ),
         Action::Status { json, private } => status(&root, &registry, json, private.as_deref()),
         Action::Classify { id, json, .. } => {
             classify_registry(&root, &registry, id.as_deref(), json)
@@ -208,6 +271,7 @@ fn examine(
     isolated: bool,
     dir: Option<&Path>,
 ) -> Result<Receipt> {
+    let _span = capture::span(0);
     let (version, cases) = Version::read(root, r, tool)?;
     let private = dir
         .map(|p| private::Exam::load(root, p, tool, &cases))

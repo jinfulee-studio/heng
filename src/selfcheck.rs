@@ -59,6 +59,7 @@ impl Exam<'_> {
             }
             cases.push(c);
         }
+        let _span = crate::capture::span(0);
         let mut marks = vec![];
         for c in &cases {
             let raw = match self.runs.entry(c.input.clone()) {
@@ -344,21 +345,25 @@ pub fn check(isolated: bool) -> Result<()> {
     let dir = tempfile::tempdir()?;
     let suite = Suite::new(dir.path(), isolated)?;
     std::thread::scope(|s| {
-        let numbers = s.spawn(|| suite.numbers().context("报数自考"));
-        let judges = s.spawn(|| suite.judges().context("判定自考"));
-        let sampling = s.spawn(|| {
+        let numbers = s.spawn(crate::capture::worker(|| {
+            suite.numbers().context("报数自考：精确计数器")
+        }));
+        let judges = s.spawn(crate::capture::worker(|| {
+            suite.judges().context("判定自考")
+        }));
+        let sampling = s.spawn(crate::capture::worker(|| {
             suite.boundary().context("判定边界自考")?;
             suite.sampling().context("抽样自考")?;
-            suite.known_incident()
-        });
-        let rest = s.spawn(|| {
-            suite.idle().context("干活自考")?;
-            suite.own_question()?;
+            suite.known_incident()?;
             suite.jumping()?;
+            suite.own_question()
+        }));
+        let rest = s.spawn(crate::capture::worker(|| {
+            suite.idle().context("干活自考")?;
             suite.faulty_numbers().context("报数自考")
-        });
+        }));
         for job in [numbers, judges, sampling, rest] {
-            job.join().map_err(|_| anyhow::anyhow!("自考线程中止"))??;
+            crate::capture::collect(job.join().map_err(|_| anyhow::anyhow!("自考线程中止"))??);
         }
         Ok(())
     })

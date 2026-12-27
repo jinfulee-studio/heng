@@ -195,3 +195,93 @@ fn old_registrations_and_receipts_are_read_but_never_assume_publicity() {
         assert_eq!(row["verdict"], "limited");
     }
 }
+
+#[test]
+fn batch_keeps_order_duplicates_and_unknowns() {
+    let tmp = demo();
+    let input = tmp.path().join("input.json");
+    let args = ["classify", "--batch", input.to_str().unwrap()];
+    fs::write(&input, r#"[{},{"private_history":true},{}]"#).unwrap();
+    let rows = heng(tmp.path(), &args, 0);
+    assert_eq!(rows.as_array().unwrap().len(), 3);
+    assert_eq!(rows[0], rows[2]);
+    assert_eq!(rows[0]["visibility"], "pending");
+    assert_eq!(rows[1]["visibility"], "private");
+    for invalid in ["[]", r#"[{},{"bad":false}]"#] {
+        fs::write(&input, invalid).unwrap();
+        let result = Command::new(env!("CARGO_BIN_EXE_heng"))
+            .args(args)
+            .output()
+            .unwrap();
+        assert_eq!(result.status.code(), Some(2));
+        assert!(result.stdout.is_empty());
+    }
+}
+
+#[test]
+fn acceptance_requires_engine_and_tool_and_never_runs_the_tool() {
+    let tmp = demo();
+    let r = heng(tmp.path(), &["accept", "demo"], 1);
+    assert_eq!(r["accepted"], false);
+    assert_eq!(r["improved"], false);
+    assert_eq!(r["subjects"][0]["subject"], "@heng");
+    assert_eq!(r["subjects"][1]["subject"], "demo");
+    assert!(!tmp.path().join("evals/heng/results").exists());
+}
+
+#[test]
+fn public_exam_is_not_a_private_exam() {
+    let tmp = demo();
+    let root = tmp.path();
+    let dir = tempfile::tempdir().unwrap();
+    assert_eq!(heng(root, &["exam", "demo"], 0)["verdict"], "limited");
+    let private = dir.path().to_str().unwrap();
+    let status = heng(root, &["status", "--private", private], 0);
+    assert_eq!(status[0]["verdict"], "limited");
+    let result = heng(root, &["accept", "demo", "--private", private], 1);
+    assert_eq!(result["subjects"][1]["quality"], "unverified");
+}
+
+#[test]
+fn capture_requires_isolation_and_never_saves_a_receipt() {
+    let tmp = demo();
+    let out = Command::new(env!("CARGO_BIN_EXE_heng"))
+        .current_dir(tmp.path())
+        .args(["capture", "demo", "--rounds", "1"])
+        .output()
+        .unwrap();
+    assert!(!tmp.path().join("evals/heng/results").exists());
+    if out.status.code() == Some(2) {
+        assert!(String::from_utf8_lossy(&out.stderr).contains("自动测量需要断网"));
+        return;
+    }
+    assert!(out.status.success());
+    let data: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(data["verdicts"][0], "limited");
+    assert_eq!(data["layers"].as_array().unwrap().len(), 4);
+    assert_eq!(data["calls"][0][0], 1);
+    for layer in data["layers"].as_array().unwrap() {
+        assert_eq!(layer["raw_us"][0], layer["p95_us"]);
+        assert_eq!(layer["p50_us"], layer["p95_us"]);
+    }
+}
+
+#[test]
+fn engine_only_needs_evidence_but_no_registration_or_git() {
+    let tmp = tempfile::tempdir().unwrap();
+    let r = heng(tmp.path(), &["accept", "--engine-only"], 1);
+    assert_eq!(r["scope"], "engine_only");
+    assert_eq!(r["engine_accepted"], false);
+    assert_eq!(r["subjects"].as_array().unwrap().len(), 1);
+    assert_eq!(r["subjects"][0]["subject"], "@heng");
+    assert!(r["subjects"][0]["candidate_sha256"].as_str().unwrap().len() == 64);
+    for args in [vec!["demo"], vec!["--private", "."]] {
+        let result = Command::new(env!("CARGO_BIN_EXE_heng"))
+            .current_dir(tmp.path())
+            .args(["accept", "--engine-only"])
+            .args(args)
+            .output()
+            .unwrap();
+        assert_eq!(result.status.code(), Some(2));
+    }
+}
