@@ -1,6 +1,6 @@
 use std::collections::{BTreeMap, BTreeSet};
-use std::fs;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+use std::{fs, io};
 
 fn task_children(pid: i32) -> Option<Vec<i32>> {
     let mut ids = Vec::new();
@@ -18,11 +18,8 @@ fn parent_pid(pid: i32) -> Option<i32> {
     let stat = fs::read(format!("/proc/{pid}/stat")).ok()?;
     // 进程名可以含空格、右括号或非 UTF-8 字节。最后一个右括号之后依次为状态和父进程号。
     let fields = stat.rsplit(|&b| b == b')').next()?;
-    let parent = std::str::from_utf8(fields)
-        .ok()?
-        .split_whitespace()
-        .nth(1)?;
-    parent.parse().ok()
+    let text = std::str::from_utf8(fields).ok()?;
+    text.split_whitespace().nth(1)?.parse().ok()
 }
 
 // Linux 容器的 PID 1 可能不会回收孤儿。每次命令结束即回收同组后代，避免多轮自考耗尽进程数。
@@ -56,9 +53,7 @@ pub(super) fn reap_group(pgid: i32) {
     while Instant::now() < deadline {
         // SAFETY: 只接管这一组，不能截走并发运行的其他考题的退出状态。
         match unsafe { libc::waitpid(-pgid, std::ptr::null_mut(), libc::WNOHANG) } {
-            -1 if std::io::Error::last_os_error().kind() != std::io::ErrorKind::Interrupted => {
-                break
-            }
+            -1 if io::Error::last_os_error().kind() != io::ErrorKind::Interrupted => break,
             0 => std::thread::sleep(Duration::from_millis(1)),
             _ => (),
         }

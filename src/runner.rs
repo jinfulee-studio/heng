@@ -33,15 +33,20 @@ fn sandbox(cwd: &Path, hidden: &[PathBuf], builtin: bool) -> Command {
     cmd.args(["--unshare-all", "--die-with-parent"]);
     // 只有内置脚本走最小只读文件树。自定义搜索路径或外部工具保留原有视图。
     let path = std::env::var_os("PATH").unwrap_or_default();
-    if builtin
-        && std::env::split_paths(&path).all(|p| p.starts_with("/usr") || p == Path::new("/bin"))
-    {
-        for dir in ["/usr", "/bin", "/lib", "/lib64"] {
-            cmd.args(["--ro-bind-try", dir, dir]);
+    let mut paths = std::env::split_paths(&path);
+    if builtin && paths.all(|p| p.starts_with("/usr") || p == Path::new("/bin")) {
+        // 内置题目只同步执行子命令，无后台任务。每轮仍使用独立的 PID 命名空间。
+        cmd.args(["--as-pid-1", "--ro-bind", "/usr", "/usr"]);
+        for dir in ["/bin", "/lib", "/lib64"] {
+            let alias = format!("usr{dir}");
+            if fs::read_link(dir).is_ok_and(|p| p == Path::new(&alias)) {
+                cmd.args(["--symlink", &alias, dir]);
+            } else {
+                cmd.args(["--ro-bind-try", dir, dir]);
+            }
         }
-        for dev in ["/dev/null", "/dev/urandom"] {
-            cmd.args(["--dev-bind", dev, dev]);
-        }
+        cmd.args(["--dev-bind", "/dev/null", "/dev/null"]);
+        cmd.args(["--dev-bind", "/dev/urandom", "/dev/urandom"]);
     } else {
         cmd.args(["--ro-bind", "/", "/"])
             .args(["--dev", "/dev", "--proc", "/proc"]);
@@ -446,6 +451,7 @@ fn sandbox_masks_directories_after_binding_work() {
     let cmd = sandbox(Path::new("/work"), &hidden, false);
     let args: Vec<_> = cmd.get_args().map(|s| s.to_str().unwrap()).collect();
     assert!(args.contains(&"--unshare-all"));
+    assert!(!args.contains(&"--as-pid-1"));
     assert!(args.ends_with(&[
         "--bind",
         "/work",
@@ -474,4 +480,63 @@ fn only_builtin_self_checks_share_the_launch_shell() {
     let mut other = vec!["true".to_owned()];
     launch(&mut other, true);
     assert_eq!(other[4], "true");
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn builtin_mounts_preserve_system_layout_and_process_limits() {
+    // Run with a fixed search path without changing other test threads.
+    const NAME: &str = "runner::builtin_mounts_preserve_system_layout_and_process_limits";
+    if std::env::var_os("HENG_TEST_BUILTIN_CHILD").is_none() {
+        for path in ["/usr/bin:/bin", "/custom:/usr/bin:/bin"] {
+            let output = Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", NAME])
+                .env("HENG_TEST_BUILTIN_CHILD", "1")
+                .env("PATH", path)
+                .output()
+                .unwrap();
+            assert!(output.status.success(), "{output:?}");
+            assert!(String::from_utf8_lossy(&output.stdout).contains("1 passed"));
+        }
+        return;
+    }
+    let dir = tempdir().unwrap();
+    let cwd = dir.path();
+    let cmd = sandbox(cwd, &[], true);
+    let args: Vec<_> = cmd.get_args().map(|s| s.to_str().unwrap()).collect();
+    assert!(args.contains(&"--unshare-all") && args.contains(&"--die-with-parent"));
+    if std::env::var("PATH").unwrap().starts_with("/custom:") {
+        assert!(!args.contains(&"--as-pid-1"));
+        return;
+    }
+    assert!(args.contains(&"--as-pid-1"));
+    for path in ["/bin", "/lib", "/lib64"] {
+        let alias = format!("usr{path}");
+        let wanted = if fs::read_link(path).is_ok_and(|p| p == Path::new(&alias)) {
+            ["--symlink", &alias, path]
+        } else {
+            ["--ro-bind-try", path, path]
+        };
+        assert!(args.windows(3).any(|w| w == wanted));
+    }
+    if !network_isolated() {
+        return;
+    }
+    for (body, expected) in [
+        (
+            "test $$ -eq 1 && test ! -d /proc/self && test -r /dev/urandom && /bin/sh -c 'exit 0'",
+            Ok(0),
+        ),
+        ("exit 2", Ok(2)),
+        ("exit 137", Err("被信号终止")),
+        ("sleep 4", Err("超时")),
+    ] {
+        let mut c = sandbox(cwd, &[], true);
+        clean(&mut c, cwd);
+        c.args(["sh", "-c", body]);
+        assert_eq!(
+            spawn(&mut c, Duration::from_secs(1)),
+            expected.map_err(String::from)
+        );
+    }
 }
