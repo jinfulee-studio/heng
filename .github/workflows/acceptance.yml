@@ -41,6 +41,23 @@ jobs:
         run: |
           rustup default stable
           python3 -B checks/clean_bench.py --root ref-a --candidate ref-b --out receipts
+      - name: Check evidence and test the isolated candidate
+        if: always() && hashFiles('checks/clean_bench.py') != ''
+        run: |
+          if [ -f receipts/failure.log ]; then
+            tail -40 receipts/failure.log
+            python3 - <<'PY'
+          import json, pathlib
+          for p in pathlib.Path('receipts').glob('*/*.json'):
+              data = json.loads(p.read_bytes())
+              if isinstance(data,dict) and data.get('exit') and p.stem != 'broken':
+                  print(p,str(data.get('stderr'))[-1200:],str(data.get('stdout'))[-900:])
+          PY
+            exit 2
+          fi
+          python3 -B checks/clean_bench.py --verify receipts || test $? = 1
+          cd ref-b
+          cargo test --locked
       - uses: actions/upload-artifact@v4
         if: always() && hashFiles('checks/clean_bench.py') != ''
         with:
