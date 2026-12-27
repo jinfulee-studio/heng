@@ -1,0 +1,48 @@
+name: Isolated acceptance
+on:
+  push:
+    branches: [codex/verify-11]
+    paths: ['.github/workflows/acceptance.yml', 'checks/clean_bench.py']
+permissions:
+  contents: read
+jobs:
+  compare:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Verify fresh runner and isolated execution
+        run: |
+          set -eu
+          nproc
+          grep Cpus_allowed_list /proc/self/status
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends bubblewrap strace
+          bwrap --version
+          test "$(readlink /proc/self/ns/net)" != "$(bwrap --unshare-all --die-with-parent --ro-bind / / --dev /dev --proc /proc -- readlink /proc/self/ns/net)"
+          bwrap --unshare-all --die-with-parent --as-pid-1 --ro-bind / / --dev /dev --proc /proc -- sh -c 'test $$ -eq 1'
+      - uses: actions/checkout@v4
+        if: hashFiles('checks/clean_bench.py') != ''
+        with:
+          ref: d9ee5c9b65849a6af85c51a9a132a246402762bb
+          path: ref-a
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        if: hashFiles('checks/clean_bench.py') != ''
+        with:
+          ref: d132d210e1ad30e59d067e82891b6d7ecab37e08
+          path: ref-b
+          persist-credentials: false
+      - name: Compare packages and validate the measured engine
+        if: hashFiles('checks/clean_bench.py') != ''
+        run: |
+          rustup default stable
+          python3 -B checks/clean_bench.py --root ref-a --candidate ref-b --out receipts
+      - uses: actions/upload-artifact@v4
+        if: always() && hashFiles('checks/clean_bench.py') != ''
+        with:
+          name: heng-offline-evidence
+          path: receipts/
+          retention-days: 14
