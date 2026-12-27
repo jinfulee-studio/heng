@@ -143,23 +143,15 @@ fn bytes(mut f: fs::File) -> Result<Vec<u8>> {
 
 fn execute(argv: &[String], cwd: &Path, isolated: Isolation, limit: Duration) -> Result<Run> {
     let _span = crate::capture::span(2);
-    let mut cmd = if let Some(hidden) = isolated {
-        let mut wrapper = sandbox(cwd, hidden);
-        // 包装器自身启动失败不能被判为拦截。
-        const LAUNCH: &str = r#"printf 'heng-started' >&2; exec "$@""#;
-        wrapper
-            .args(["/bin/sh", "-c", LAUNCH, "heng"])
-            .arg(&argv[0]);
-        wrapper
-    } else {
-        Command::new(&argv[0])
+    let (mut cmd, args) = match isolated {
+        Some(hidden) => (sandbox(cwd, hidden), argv),
+        None => (Command::new(&argv[0]), &argv[1..]),
     };
+    cmd.args(args);
     clean(&mut cmd, cwd);
     let out = tempfile::tempfile()?;
     let err = tempfile::tempfile()?;
-    cmd.args(&argv[1..])
-        .stdout(out.try_clone()?)
-        .stderr(err.try_clone()?);
+    cmd.stdout(out.try_clone()?).stderr(err.try_clone()?);
     let code = spawn(&mut cmd, limit);
     let mut stderr = bytes(err)?;
     if isolated.is_some() && code.is_ok() {
@@ -210,15 +202,20 @@ pub fn expand(args: &[String], root: &Path, work: &Path, input: &Path) -> Vec<St
         .collect()
 }
 
+// 只有内置自考脚本可直接报告启动。外部命令及旧测试始终逐参数传给固定包装器。
+fn launch(args: &mut Vec<String>, builtin: bool) {
+    const START: &str = "printf heng-started >&2; ";
+    if builtin && matches!(&args[..], [sh, flag, _, ..] if sh == "sh" && flag == "-c") {
+        args[2].insert_str(0, START);
+    } else {
+        let script = format!(r#"{START}exec "$@""#);
+        args.splice(..0, ["/bin/sh".into(), "-c".into(), script, "heng".into()]);
+    }
+}
+
 pub fn runs(root: &Path, tool: &Tool, c: &Case, isolated: Isolation) -> Result<Vec<Run>> {
-    runs_from(
-        root,
-        tool,
-        tool.input(root, c)?.as_deref(),
-        isolated,
-        None,
-        None,
-    )
+    let input = tool.input(root, c)?;
+    runs_from(root, tool, input.as_deref(), isolated, None, None)
 }
 
 pub fn runs_from(
@@ -232,13 +229,16 @@ pub fn runs_from(
     let _span = crate::capture::span(1);
     let tmp = tempdir()?;
     let work = tmp.path().join("work");
-    let input = match &src {
+    let input = match src {
         Some(f) if f.is_file() => work.join(f.file_name().unwrap()),
         _ => work.clone(),
     };
     let mut args = expand(&tool.run, root, &work, &input);
+    if isolated.is_some() {
+        launch(&mut args, deadline.is_some());
+    }
     let argc = args.len();
-    let mut results = Vec::new();
+    let mut results = Vec::with_capacity(3);
     for i in 0..3 {
         if let Some(seeds) = self_check_seeds {
             args.truncate(argc);
@@ -251,15 +251,11 @@ pub fn runs_from(
         }
         let mut limit = Duration::from_secs(tool.timeout_sec);
         if let Some(end) = deadline {
-            limit = limit.min(
-                end.checked_duration_since(Instant::now())
-                    .context("自考超时")?,
-            );
+            let left = end.checked_duration_since(Instant::now());
+            limit = limit.min(left.context("自考超时")?);
         }
-        results.push(
-            execute(&args, &work, isolated, limit)
-                .unwrap_or_else(|_| Run::error("无法读取运行输出")),
-        );
+        let run = execute(&args, &work, isolated, limit);
+        results.push(run.unwrap_or_else(|_| Run::error("无法读取运行输出")));
         if work.exists() {
             fs::remove_dir_all(&work)?;
         }
@@ -388,7 +384,10 @@ fn legacy_run(
         };
         fs::write(target, fake)?;
     }
-    let argv = expand(cmd, repo, repo, repo);
+    let mut argv = expand(cmd, repo, repo, repo);
+    if isolated.is_some() {
+        launch(&mut argv, false);
+    }
     let mut hidden = isolated.unwrap_or_default().to_vec();
     let copied = repo.join("evals/heng");
     if copied.is_dir() {
@@ -446,4 +445,22 @@ fn sandbox_masks_directories_after_binding_work() {
         "/private",
         "--"
     ]));
+}
+
+#[test]
+fn only_builtin_self_checks_share_the_launch_shell() {
+    let original = ["sh", "-c", "printf '%s' \"$1\"", "self", "two words; $HOME"].map(String::from);
+    let mut tool = original.to_vec();
+    launch(&mut tool, false);
+    assert_eq!(&tool[4..], original);
+    let mut builtin = original.to_vec();
+    launch(&mut builtin, true);
+    assert_eq!(&builtin[3..], &original[3..]);
+    assert_eq!(
+        builtin[2],
+        format!("printf heng-started >&2; {}", original[2])
+    );
+    let mut other = vec!["true".to_owned()];
+    launch(&mut other, true);
+    assert_eq!(other[4], "true");
 }

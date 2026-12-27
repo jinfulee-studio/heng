@@ -354,12 +354,12 @@ pub fn check(isolated: bool) -> Result<()> {
         let sampling = s.spawn(crate::capture::worker(|| {
             suite.boundary().context("判定边界自考")?;
             suite.sampling().context("抽样自考")?;
-            suite.known_incident()
+            suite.known_incident()?;
+            suite.jumping()?;
+            suite.own_question()
         }));
         let rest = s.spawn(crate::capture::worker(|| {
             suite.idle().context("干活自考")?;
-            suite.own_question()?;
-            suite.jumping()?;
             suite.faulty_numbers().context("报数自考")
         }));
         for job in [numbers, judges, sampling, rest] {
