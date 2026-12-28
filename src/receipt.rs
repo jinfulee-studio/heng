@@ -11,51 +11,30 @@ use std::{
 };
 use time::{format_description::well_known::Rfc3339, OffsetDateTime};
 
+mod tree;
+use tree::{relative_bytes, Tree};
+
 fn frame(hash: &mut Sha256, bytes: &[u8]) {
     hash.update((bytes.len() as u64).to_le_bytes());
     hash.update(bytes);
 }
 
-fn tree(hash: &mut Sha256, path: &Path) -> Result<()> {
-    ensure!(!path.is_symlink(), "拒绝软链接 {}", path.display());
-    if path.is_dir() {
-        hash.update(b"D");
-        let mut entries = fs::read_dir(path)?.collect::<std::io::Result<Vec<_>>>()?;
-        entries.sort_by_key(|e| e.file_name());
-        hash.update((entries.len() as u64).to_le_bytes());
-        for e in entries {
-            frame(hash, e.file_name().as_encoded_bytes());
-            tree(hash, &e.path())?;
-        }
-    } else {
-        ensure!(path.is_file(), "不是普通文件 {}", path.display());
-        hash.update(b"F");
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            hash.update([u8::from(path.metadata()?.permissions().mode() & 0o111 != 0)]);
-        }
-        frame(hash, &fs::read(path)?);
-    }
-    Ok(())
-}
-
 pub fn directory_hash(path: &Path) -> Result<String> {
-    let mut hash = Sha256::new();
-    tree(&mut hash, path)?;
-    Ok(format!("{:x}", hash.finalize()))
+    Tree::open(path)?.digest(path)
 }
 
-fn sources(root: &Path, t: &Tool) -> Result<String> {
+fn sources(tree: &Tree, t: &Tool) -> Result<String> {
+    let root = tree.root;
     let mut hash = Sha256::new();
     for file in &t.sources {
         frame(&mut hash, file.as_bytes());
-        tree(&mut hash, &inside(root, &root.join(file))?)?;
+        tree.append(&mut hash, &inside(root, &root.join(file))?)?;
     }
     Ok(format!("{:x}", hash.finalize()))
 }
 
-fn exam(root: &Path, t: &Tool) -> Result<(String, Vec<Case>)> {
+fn exam(tree: &Tree, t: &Tool) -> Result<(String, Vec<Case>)> {
+    let root = tree.root;
     let (bytes, cases) = t.cases(root)?;
     let mut hash = Sha256::new();
     frame(&mut hash, &bytes);
@@ -66,29 +45,33 @@ fn exam(root: &Path, t: &Tool) -> Result<(String, Vec<Case>)> {
             hash.update(b"missing");
             frame(&mut hash, file.as_bytes());
         } else {
-            tree(&mut hash, &inside(root, &path)?)?;
+            tree.append(&mut hash, &inside(root, &path)?)?;
         }
     }
     let cmd = t.legacy_test.as_deref().unwrap_or_default();
     for expanded in crate::runner::expand(cmd, root, root, root) {
+        // Windows 规范化后的根目录可能带有 \\?\ 前缀，不能直接拼接正斜杠。
+        #[cfg(windows)]
+        let expanded = expanded.replace('/', "\\");
         let path = root.join(expanded);
         if path.is_file() {
             let real = path.canonicalize()?;
             if let Ok(rel) = real.strip_prefix(root) {
-                frame(&mut hash, rel.as_os_str().as_encoded_bytes());
-                tree(&mut hash, &real)?;
+                frame(&mut hash, &relative_bytes(rel));
+                tree.append(&mut hash, &real)?;
             }
         }
     }
     for c in &cases {
         if let Some(input) = t.input(root, c)? {
-            tree(&mut hash, &input)?;
+            tree.append(&mut hash, &input)?;
         }
     }
     Ok((format!("{:x}", hash.finalize()), cases))
 }
 
-fn policy(root: &Path, r: &Registry, t: &Tool) -> Result<String> {
+fn policy(tree: &Tree, r: &Registry, t: &Tool) -> Result<String> {
+    let root = tree.root;
     let doc = inside(root, &root.join(&r.standard_doc))?;
     // 分类事实有独立的摘要，单改分类不作废已有的质量验收。
     let mut registration = t.clone();
@@ -97,7 +80,7 @@ fn policy(root: &Path, r: &Registry, t: &Tool) -> Result<String> {
         registration,
         &r.uses[&t.usage],
         &r.standard_doc,
-        directory_hash(&doc)?,
+        tree.digest(&doc)?,
     ))?;
     let mut hash = Sha256::new();
     hash.update(bytes);
@@ -121,14 +104,18 @@ pub struct Version {
 
 impl Version {
     pub fn read(root: &Path, r: &Registry, t: &Tool) -> Result<(Self, Vec<Case>)> {
-        let (exam_sha256, cases) = exam(root, t)?;
+        Self::from_tree(&Tree::open(root)?, r, t)
+    }
+
+    fn from_tree(tree: &Tree, r: &Registry, t: &Tool) -> Result<(Self, Vec<Case>)> {
+        let (exam_sha256, cases) = exam(tree, t)?;
         Ok((
             Self {
                 tool_id: t.id.clone(),
-                source_sha256: sources(root, t)?,
+                source_sha256: sources(tree, t)?,
                 exam_sha256,
                 standard_version: r.standard_version,
-                registration_sha256: policy(root, r, t)?,
+                registration_sha256: policy(tree, r, t)?,
             },
             cases,
         ))
@@ -231,9 +218,10 @@ pub struct Status {
 }
 
 pub fn status(root: &Path, r: &Registry, t: &Tool, private_hash: Option<&str>) -> Result<Status> {
-    let source_sha256 = sources(root, t).ok();
-    let exam_sha256 = exam(root, t).ok().map(|(hash, _)| hash);
-    let registration_sha256 = policy(root, r, t)?;
+    let tree = Tree::open(root)?;
+    let source_sha256 = sources(&tree, t).ok();
+    let exam_sha256 = exam(&tree, t).ok().map(|(hash, _)| hash);
+    let registration_sha256 = policy(&tree, r, t)?;
     let version = source_sha256
         .as_ref()
         .zip(exam_sha256.as_ref())
@@ -307,3 +295,6 @@ pub fn status(root: &Path, r: &Registry, t: &Tool, private_hash: Option<&str>) -
         exam_sha256,
     })
 }
+
+#[cfg(test)]
+mod portable;
